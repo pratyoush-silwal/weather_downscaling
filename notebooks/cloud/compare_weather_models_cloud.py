@@ -37,7 +37,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", default="configs/default.yaml")
     parser.add_argument("--report", default="notebooks/cloud/compare_weather_models_report.md")
     parser.add_argument("--output-dir", default="notebooks/cloud/artifacts")
-    parser.add_argument("--split", choices=["train", "val", "test", "all"], default="test")
+    parser.add_argument("--split", choices=["train", "val", "test", "all"], default="val")
     parser.add_argument("--months", nargs="*", default=None)
     return parser.parse_args()
 
@@ -54,7 +54,7 @@ from src.training.train import collate_samples, default_split_months, resolve_de
 
 
 TARGET_NAMES = ["temperature", "precipitation", "u_wind", "v_wind"]
-EVENT_THRESHOLD = 0.1
+EVENT_THRESHOLD = 0.0001
 
 
 def month_from_path(path: Path) -> str:
@@ -143,7 +143,7 @@ def precip_event_metrics(y_true: torch.Tensor, y_pred: torch.Tensor, threshold: 
     far = fp / (tp + fp) if (tp + fp) else float("nan")
     csi = tp / (tp + fp + fn) if (tp + fp + fn) else float("nan")
     fbias = (tp + fp) / (tp + fn) if (tp + fn) else float("nan")
-    return {"pod": pod, "far": far, "csi": csi, "frequency_bias": fbias}
+    return {"pod": pod, "far": far, "csi": csi, "frequency_bias": fbias, "observed_events": tp + fn}
 
 
 def metrics_for_channel(y_true: torch.Tensor, y_pred: torch.Tensor, is_precip: bool = False, node_mask: torch.Tensor | None = None) -> dict[str, float]:
@@ -180,8 +180,8 @@ def require_artifact(path: Path, model_name: str) -> Path:
 
 
 def load_mlp(device: torch.device, config: dict[str, Any]):
-    model = build_mlp_baseline_from_config(config["baselines"]["mlp"])
     state_path = require_artifact(artifact_path(config["baselines"]["output_dir"], "mlp", "model.pt"), "mlp")
+    model = build_mlp_baseline_from_config(load_config(state_path.parent / "config.yaml")["baselines"]["mlp"])
     state = torch.load(state_path, map_location="cpu", weights_only=False)
     model.load_state_dict(state)
     model.to(device)
@@ -196,9 +196,9 @@ def load_xgboost(config: dict[str, Any]):
 
 
 def load_gnn(device: torch.device, config: dict[str, Any]):
-    model = build_pignn_from_config(config["model"])
     checkpoint_path = require_artifact(artifact_path(config["training"]["checkpoint_dir"], "best.pt"), "gnn")
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    model = build_pignn_from_config(checkpoint["config"]["model"])
     model.load_state_dict(checkpoint["model_state"])
     model.to(device)
     model.eval()
@@ -217,6 +217,7 @@ def compare_stream(model_name, loader, device, config):
     edges = (dataset.edge_index.to(device), dataset.edge_attr.to(device)) if model_name == "gnn" else ()
     sums = torch.zeros(9, 4, dtype=torch.float64)
     events = torch.zeros(3, dtype=torch.float64)
+    native_stats = torch.zeros(4, 4, dtype=torch.float64)
     scatter, truth, series, observed = [], [], [], []
     stride = max(1, math.ceil(len(dataset) / 200))
     node_stride = max(1, math.ceil(len(dataset.pos) / 128))
@@ -235,12 +236,19 @@ def compare_stream(model_name, loader, device, config):
             if step < 168:
                 series.append(p[:, :1].clone())
                 observed.append(y[:, :1].clone())
-            valid = torch.isfinite(y) & torch.isfinite(p) & dataset.in_region_mask[:, None]
+            if not torch.isfinite(p).all():
+                raise FloatingPointError("Non-finite comparison prediction")
+            valid = torch.isfinite(y) & dataset.in_region_mask[:, None]
             a, b = (torch.where(valid, field, 0).double() for field in (y, p))
             d = b - a
+            native_valid = valid & batch["native_node_mask"][..., None]
+            native_err = torch.where(native_valid, d, 0)
+            for i, field in enumerate((native_valid, native_err.square(), native_err.abs(), native_err)):
+                native_stats[i] += field.sum((0, 1))
             for i, field in enumerate((valid, a, b, a*a, b*b, a*b, d, d.abs(), d*d)):
                 sums[i] += field.sum((0, 1))
-            wet, rain = a[..., 1] >= EVENT_THRESHOLD, b[..., 1] >= EVENT_THRESHOLD
+            threshold = config["evaluation"]["precipitation_event_threshold_m"]
+            wet, rain = y[..., 1] >= threshold, p[..., 1] >= threshold
             for i, event in enumerate((wet & rain, ~wet & rain, wet & ~rain)):
                 events[i] += (event & valid[..., 1]).sum()
     n, a, b, aa, bb, ab, d, ad, dd = sums
@@ -252,6 +260,15 @@ def compare_stream(model_name, loader, device, config):
     k = 1 - ((r-1)**2 + (ratio(vb,va).sqrt()-1)**2 + (ratio(b,a)-1)**2).sqrt()
     table = pd.DataFrame(dict(rmse=(dd/n).sqrt(), mae=ad/n, bias=d/n, corr=r, r2=skill, nse=skill, kge=k), index=TARGET_NAMES)
     tp, fp, fn = events
+    nn, nss, nabs, nbias = native_stats
+    table["native_coordinate_rmse"] = (nss / nn).sqrt()
+    table["native_coordinate_mae"] = nabs / nn
+    table["native_coordinate_bias"] = nbias / nn
+    table["native_coordinate_valid_count"] = nn
+    table.loc["precipitation", "observed_events"] = float(tp + fn)
+    table.loc["precipitation", "event_threshold_mm_per_interval"] = threshold * 1000
+    for metric in ("rmse", "mae", "bias"):
+        table.loc["precipitation", metric + "_mm_per_hour_interval"] = table.loc["precipitation", metric] * 1000
     for key, value in dict(pod=ratio(tp,tp+fn), far=ratio(fp,tp+fp), csi=ratio(tp,tp+fp+fn),
                            frequency_bias=ratio(tp+fp,tp+fn)).items():
         table.loc["precipitation", key] = float(value)
@@ -323,19 +340,25 @@ def main() -> None:
     dynamic = {month_from_path(path): path for path in sorted(dynamic_dir.glob("era5_dynamic_*.pt"))}
     targets = {month_from_path(path): path for path in sorted(target_dir.glob("targets_*.pt"))}
     months = sorted(set(dynamic) & set(targets))
-    if args.months:
-        months = [month for month in months if month in set(args.months)]
+    saved_split = resolve_path(config["training"]["checkpoint_dir"]) / "split.json"
+    if saved_split.exists():
+        manifest = json.loads(saved_split.read_text())
+        train_months, val_months, test_months = (manifest[k] for k in ("train", "validation", "test"))
     else:
         train_months, val_months, test_months = default_split_months(config, months)
-        if args.split == "train":
-            months = train_months
-        elif args.split == "val":
-            months = val_months
-        elif args.split == "test":
-            months = test_months
+    split = {"train": train_months, "val": val_months, "test": test_months, "all": train_months+val_months+test_months}[args.split]
+    selected = args.months or split
+    if not set(selected) <= set(split) & set(months):
+        raise ValueError("Requested comparison month unavailable or outside split")
+    months = selected
     assert months, "No paired months found."
 
     dataset = WeatherGraphDataset(graph_path, [dynamic[m] for m in months], [targets[m] for m in months])
+    if saved_split.exists():
+        if manifest["graph_id"] != dataset.graph_id:
+            raise ValueError("Comparison graph differs from training")
+        if months == val_months and dataset.data_id != manifest["validation_data_id"]:
+            raise ValueError("Validation packages changed since training")
     loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0, collate_fn=collate_samples)
     region_mask = dataset.in_region_mask
 
@@ -349,6 +372,14 @@ def main() -> None:
     series = {}
 
     for model_name in requested_models:
+        if model_name in ("mlp", "xgboost"):
+            baseline_dir = resolve_path(config["baselines"]["output_dir"]) / model_name
+            if (baseline_dir / "metrics.json").exists():
+                info = json.loads((baseline_dir / "metrics.json").read_text())
+                if (info.get("graph_id") != dataset.graph_id or info["train_months"] != train_months
+                        or info["val_months"] != val_months or (saved_split.exists() and
+                        info.get("train_data_id") != manifest["train_data_id"])):
+                    raise ValueError(f"Incompatible graph, data or split: {model_name}")
         try:
             table, pred, y_true, series[model_name], observed = compare_stream(model_name, loader, device, config)
         except FileNotFoundError as exc:
@@ -362,8 +393,8 @@ def main() -> None:
         summary_rows.append(
             {
                 "model": model_name,
-                "mean_rmse": float(table["rmse"].mean()),
-                "mean_mae": float(table["mae"].mean()),
+                "normalized_rmse": float(np.average(table["rmse"] / config["loss"]["channel_scales"], weights=config["loss"]["channel_weights"])),
+                "normalized_mae": float(np.average(table["mae"] / config["loss"]["channel_scales"], weights=config["loss"]["channel_weights"])),
                 "mean_kge": float(table["kge"].mean()),
                 "precip_csi": float(table.loc["precipitation", "csi"]),
             }
@@ -371,7 +402,7 @@ def main() -> None:
 
     assert summary_rows, "No model artifacts available for comparison."
     assert reference_target is not None
-    summary = pd.DataFrame(summary_rows).sort_values("mean_rmse")
+    summary = pd.DataFrame(summary_rows).sort_values("normalized_rmse")
     summary.to_csv(output_dir / "comparison_summary.csv", index=False)
     with (output_dir / "comparison_summary.json").open("w", encoding="utf-8") as handle:
         json.dump(summary.to_dict(orient="records"), handle, indent=2)
@@ -381,8 +412,8 @@ def main() -> None:
     images: list[tuple[str, Path]] = []
 
     fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-    summary.plot.bar(x="model", y="mean_rmse", ax=axes[0], legend=False, title="Mean RMSE")
-    summary.plot.bar(x="model", y="mean_mae", ax=axes[1], legend=False, title="Mean MAE")
+    summary.plot.bar(x="model", y="normalized_rmse", ax=axes[0], legend=False, title="Weighted normalized RMSE")
+    summary.plot.bar(x="model", y="normalized_mae", ax=axes[1], legend=False, title="Weighted normalized MAE")
     summary.plot.bar(x="model", y="mean_kge", ax=axes[2], legend=False, title="Mean KGE")
     for ax in axes:
         ax.grid(alpha=0.3)

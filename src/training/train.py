@@ -104,12 +104,26 @@ def split_months_by_year(
 
 def default_split_months(config: dict, months: list[str]) -> tuple[list[str], list[str], list[str]]:
     training = config["training"]
+    if training.get("split_manifest"):
+        import pandas as pd
+        ranges = load_config(training["split_manifest"])
+        groups = [pd.period_range(*ranges[key], freq="M").strftime("%Y%m").tolist()
+                  for key in ("train", "validation", "test")]
+        validate_months(months, *groups)
+        return tuple(groups)
     return split_months_by_year(
         months,
         int(training["train_years"]),
         int(training["validation_years"]),
         int(training["test_years"]),
     )
+
+
+def validate_months(available, *groups):
+    requested = [m for group in groups for m in group]
+    missing = sorted(set(requested) - set(available))
+    if missing or len(set(requested)) != len(requested):
+        raise ValueError(f"Missing or overlapping split months: missing={missing}")
 
 
 def collate_samples(samples: list[dict]) -> dict:
@@ -124,6 +138,8 @@ def collate_samples(samples: list[dict]) -> dict:
     }
     if "y" in first:
         batch["y"] = torch.stack([sample["y"] for sample in samples], dim=0)
+    if "native_node_mask" in first:
+        batch["native_node_mask"] = torch.stack([sample["native_node_mask"] for sample in samples])
     return batch
 
 
@@ -138,12 +154,14 @@ def evaluate_epoch(model, loader, loss_fn, device: torch.device) -> tuple[float,
     accumulator = StreamingMetrics()
     edge_index, edge_attr, pos = (getattr(loader.dataset, k).to(device) for k in ("edge_index", "edge_attr", "pos"))
     region = loader.dataset.in_region_mask.to(device)
+    strict_ids = region.long().cumsum(0) - 1
+    strict_edges = strict_ids[edge_index[:, region[edge_index].all(0)]]
     with torch.no_grad():
         for batch in loader:
             x = batch["x"].to(device)
             y = batch["y"].to(device)
             prediction = model(x, edge_index, edge_attr)
-            losses = loss_fn(prediction, y, edge_index, x[..., 6], pos)
+            losses = loss_fn(prediction[:, region], y[:, region], strict_edges, x[:, region, 6], pos[region])
             loss_total += losses["total"].detach().double()
             accumulator.update(prediction, y, region)
     metrics = accumulator.compute()
@@ -196,7 +214,7 @@ def write_summary(
     summary = {
         "status": "completed",
         "best_epoch": best_epoch,
-        "best_val_loss": best_val,
+        "best_validation_score": best_val,
         "best_metrics": best_metrics,
         "last_epoch": last_epoch,
         "train_months": train_months,
@@ -221,8 +239,12 @@ def main() -> None:
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     history_path = checkpoint_dir / "history.csv"
     metrics_path = checkpoint_dir / "metrics.json"
-    with (checkpoint_dir / "config.yaml").open("w", encoding="utf-8") as handle:
-        yaml.safe_dump(config, handle, sort_keys=False)
+    saved_cfg = checkpoint_dir / "config.yaml"
+    if saved_cfg.exists() and yaml.safe_load(saved_cfg.read_text()) != config:
+        raise ValueError("Run config changed; choose a fresh checkpoint directory")
+    if not args.resume and any(path.exists() for path in (history_path, metrics_path, checkpoint_dir / "last.pt")):
+        raise ValueError("Run already exists; choose a fresh checkpoint directory")
+    torch.manual_seed(config["training"]["seed"])
 
     month_files = paired_month_files(dynamic_dir, target_dir)
     if not month_files:
@@ -236,6 +258,9 @@ def main() -> None:
         train_months, val_months, test_months = default_split_months(config, available_months)
 
     train_pairs = [(d, t) for month, d, t in month_files if month in train_months]
+    validate_months(available_months, train_months, val_months, test_months)
+    if not val_months:
+        raise ValueError("Specify a nonempty held-out validation split")
     val_pairs = [(d, t) for month, d, t in month_files if month in val_months]
     if not train_pairs:
         raise ValueError("No training months selected")
@@ -249,6 +274,16 @@ def main() -> None:
         else None
     )
 
+    manifest = dict(train=train_months, validation=val_months, test=test_months, graph_id=train_loader.dataset.graph_id,
+                    train_data_id=train_loader.dataset.data_id, validation_data_id=val_loader.dataset.data_id,
+                    dynamic_dir=str(dynamic_dir), target_dir=str(target_dir))
+    manifest_path = checkpoint_dir / "split.json"
+    if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
+        raise ValueError("Run data or split changed; use a fresh run directory")
+    if args.resume and not manifest_path.exists():
+        raise ValueError("Cannot resume an unverified run")
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    saved_cfg.write_text(yaml.safe_dump(config, sort_keys=False))
     model = build_pignn_from_config(config["model"])
     device = resolve_device(config["training"]["device"])
     model.to(device)
@@ -269,6 +304,7 @@ def main() -> None:
         lapse_rate_k_per_m=float(loss_cfg["lapse_rate_k_per_m"]),
     )
 
+    loss_fn.to(device)
     epochs = int(config["training"]["epochs"])
     last_checkpoint_path = checkpoint_dir / "last.pt"
     start_epoch = 1
@@ -289,7 +325,7 @@ def main() -> None:
         model.load_state_dict(checkpoint["model_state"])
         optimizer.load_state_dict(checkpoint["optimizer_state"])
         start_epoch = int(checkpoint["epoch"]) + 1
-        best_val = float(checkpoint.get("best_val_loss", float("inf")))
+        best_val = float(checkpoint["best_validation_score"])
         best_epoch = int(checkpoint.get("best_epoch", 0))
         best_metrics = dict(checkpoint.get("best_metrics", {}))
         print(f"resuming from epoch {start_epoch}")
@@ -315,6 +351,7 @@ def main() -> None:
     for epoch in range(start_epoch, epochs + 1):
         model.train()
         running = progress.get("running", 0.0)
+        sums = torch.tensor(progress.get("sums", [0.] * 11), dtype=torch.float64, device=device)
         step = progress.get("step", 0)
         train_loader.sampler.seed = progress["seed"] if progress else int(torch.randint(2**31, ()).item())
         train_loader.sampler.skip = step * batch_size
@@ -332,16 +369,23 @@ def main() -> None:
                 prediction = model(x, edge_index, edge_attr)
             prediction = prediction.float()
             losses = loss_fn(prediction, y, edge_index, x[..., 6], pos)
+            if not torch.isfinite(y).any() and not (loss_fn.weights.lapse_rate or loss_fn.weights.divergence):
+                step += 1
+                continue
             losses["total"].backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), float(config["training"]["gradient_clip_norm"]))
+            torch.nn.utils.clip_grad_norm_(model.parameters(), float(config["training"]["gradient_clip_norm"]), error_if_nonfinite=True)
             optimizer.step()
             running += losses["total"].detach().double()
+            if "channel_counts" in losses:
+                sums[:4] += losses["channel_means"].detach().double() * losses["channel_counts"]
+                sums[4:8] += losses["channel_counts"]
+            sums[8:] += torch.stack([losses[k].detach() for k in ("data", "lapse_rate", "divergence")])
             step += 1
             if interval > 0 and step % interval == 0:
                 save_checkpoint(dict(epoch=epoch-1, model_state=model.state_dict(), optimizer_state=optimizer.state_dict(),
                                      config=config, train_months=train_months, val_months=val_months, test_months=test_months,
-                                     best_val_loss=best_val, best_epoch=best_epoch, best_metrics=best_metrics,
-                                     progress=dict(step=step, seed=train_loader.sampler.seed, running=float(running),
+                                     best_validation_score=best_val, best_epoch=best_epoch, best_metrics=best_metrics,
+                                     progress=dict(step=step, seed=train_loader.sampler.seed, running=float(running), sums=sums.tolist(),
                                                    cpu_rng=torch.get_rng_state(),
                                                    cuda_rng=torch.cuda.get_rng_state(device) if device.type == "cuda" else None)),
                                 last_checkpoint_path)
@@ -362,25 +406,33 @@ def main() -> None:
         }
         for key, value in metrics.items():
             history_row[key] = value
+        for name, value in zip(("t2m", "tp", "u", "v"), sums[:4] / sums[4:8]):
+            history_row["train_normalized_" + name] = float(value)
+        for key, value in zip(("data", "lapse_rate", "divergence"), sums[8:] / len(train_loader)):
+            history_row["train_" + key] = float(value)
+            history_row["weighted_" + key] = float(value) * loss_cfg["weights"][key]
         append_history_row(history_path, history_row)
 
         checkpoint = {
             "epoch": epoch,
             "model_state": model.state_dict(),
+            "graph_id": train_loader.dataset.graph_id,
             "optimizer_state": optimizer.state_dict(),
             "config": config,
             "train_months": train_months,
             "val_months": val_months,
             "test_months": test_months,
-            "best_val_loss": best_val,
+            "best_validation_score": best_val,
             "best_epoch": best_epoch,
             "best_metrics": best_metrics,
         }
-        if val_loss <= best_val:
-            best_val = val_loss
+        from src.training.metrics import normalized_score
+        score = normalized_score(metrics, config)
+        if score <= best_val:
+            best_val = score
             best_epoch = epoch
             best_metrics = metrics
-            checkpoint["best_val_loss"] = best_val
+            checkpoint["best_validation_score"] = best_val
             checkpoint["best_epoch"] = best_epoch
             checkpoint["best_metrics"] = best_metrics
             save_checkpoint(checkpoint, checkpoint_dir / "best.pt")

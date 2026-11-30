@@ -78,7 +78,7 @@ The project separates static and dynamic data.
 Static graph:
 
 ```text
-data/processed/nepal_graph.pt
+data/processed/rectangle_hourly_v1/graph.pt
 ```
 
 Contains:
@@ -97,7 +97,7 @@ metadata
 Dynamic ERA5 tensors:
 
 ```text
-data/processed/era5_dynamic_11ch/era5_dynamic_YYYYMM.pt
+data/processed/rectangle_hourly_v1/inputs/era5_dynamic_YYYYMM.pt
 ```
 
 Each monthly file contains:
@@ -139,7 +139,7 @@ Feature order:
 Final monthly target tensors:
 
 ```text
-data/processed/targets/targets_YYYYMM.pt
+data/processed/rectangle_hourly_v1/targets/targets_YYYYMM.pt
 ```
 
 Each monthly file contains:
@@ -232,7 +232,7 @@ python src/data/build_graph.py
 Output:
 
 ```text
-data/processed/nepal_graph.pt
+data/processed/rectangle_hourly_v1/graph.pt
 ```
 
 The graph uses k-nearest neighbors. The default is:
@@ -330,7 +330,7 @@ python src/data/preprocess_era5.py --months 199001 199002
 Output:
 
 ```text
-data/processed/era5_dynamic_11ch/
+data/processed/rectangle_hourly_v1/inputs/
 ```
 
 The script writes atomically through `.part` files. If a preprocessing run is interrupted, invalid dynamic tensor files are rewritten on the next run.
@@ -346,7 +346,7 @@ python src/data/preprocess_era5land.py
 Output:
 
 ```text
-data/processed/targets_era5land/
+data/processed/rectangle_hourly_v1/targets_era5land/
 ```
 
 Then build the final monthly target packages used by training:
@@ -358,7 +358,7 @@ python src/data/build_targets.py
 Output:
 
 ```text
-data/processed/targets/
+data/processed/rectangle_hourly_v1/targets/
 ```
 
 ## Dataset Usage
@@ -369,8 +369,8 @@ Use `WeatherGraphDataset` to combine the static graph and dynamic monthly tensor
 from src.data.dataset import WeatherGraphDataset
 
 dataset = WeatherGraphDataset(
-    "data/processed/nepal_graph.pt",
-    "data/processed/era5_dynamic_11ch",
+    "data/processed/rectangle_hourly_v1/graph.pt",
+    "data/processed/rectangle_hourly_v1/inputs",
 )
 
 sample = dataset[0]
@@ -547,7 +547,7 @@ python src/data/preprocess_era5.py
 python src/data/preprocess_era5land.py
 python src/data/build_targets.py
 python src/training/train.py
-python src/training/evaluate.py --checkpoint checkpoints/best.pt --split test
+python src/training/evaluate.py --split val
 python src/training/train_baseline.py --model interpolation
 python src/training/train_baseline.py --model mlp
 python src/training/train_baseline.py --model xgboost
@@ -555,6 +555,10 @@ python src/training/sweep.py --config configs/default.yaml --sweep-config config
 ```
 
 ## Notes
+
+- The first experiment uses the full rectangle and data loss only. Coarse rain is an input, not a lower bound on the prediction. Regenerate legacy tensors: graph identity, channel units and matching hourly timestamps are required.
+- The split is frozen in `configs/rectangle_split.yaml`. Select by weighted normalized validation RMSE; explicitly evaluate test only after selection. ERA5-Land agreement does not establish independently observed fine-scale skill.
+- Run the opt-in CPU integration check with `RUN_REAL_WEATHER_SMOKE=1 python -B -m unittest discover -s tests`. It requires the rectangle graph and local summer 1990 archives; all test outputs are temporary.
 
 - Dynamic ERA5 tensor files are large because they store hourly values for every graph node.
 - The default input tensor has 11 node features and the default target tensor has 4 channels.

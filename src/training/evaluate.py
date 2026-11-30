@@ -22,11 +22,11 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate a trained PI-GNN checkpoint.")
     parser.add_argument("--config", default="configs/default.yaml")
     parser.add_argument("--graph", default=None)
-    parser.add_argument("--checkpoint", default="checkpoints/best.pt")
+    parser.add_argument("--checkpoint", default=None)
     parser.add_argument("--dynamic-dir", default=None)
     parser.add_argument("--target-dir", default=None)
     parser.add_argument("--months", nargs="*", default=None)
-    parser.add_argument("--split", choices=["train", "val", "test", "all"], default="test")
+    parser.add_argument("--split", choices=["train", "val", "test", "all"], default="val")
     parser.add_argument("--device", default=None)
     return parser.parse_args()
 
@@ -56,6 +56,7 @@ def collate_samples(samples: list[dict]) -> dict:
         "y": torch.stack([sample["y"] for sample in samples], dim=0),
         "pos": first["pos"],
         "in_region_mask": first["in_region_mask"],
+        "native_node_mask": first["native_node_mask"],
         "edge_index": first["edge_index"],
         "edge_attr": first["edge_attr"],
         "timestamp": [sample["timestamp"] for sample in samples],
@@ -72,16 +73,15 @@ def main() -> None:
     dynamic = {month_from_path(path): path for path in sorted(dynamic_dir.glob("era5_dynamic_*.pt"))}
     targets = {month_from_path(path): path for path in sorted(target_dir.glob("targets_*.pt"))}
     months = sorted(set(dynamic) & set(targets))
-    if args.months:
-        months = [month for month in months if month in set(args.months)]
-    elif args.split != "all":
-        train_months, val_months, test_months = default_split_months(config, months)
-        split_lookup = {
-            "train": train_months,
-            "val": val_months,
-            "test": test_months,
-        }
-        months = split_lookup[args.split]
+    checkpoint = torch.load(resolve_path(args.checkpoint or Path(config["training"]["checkpoint_dir"]) / "best.pt"), map_location="cpu", weights_only=False)
+    groups = {k: checkpoint[k + "_months"] for k in ("train", "val", "test")}
+    selected = sum(groups.values(), []) if args.split == "all" else groups[args.split]
+    if args.months and not set(args.months) <= set(selected):
+        raise ValueError("Requested months outside checkpoint split")
+    selected = args.months or selected
+    if not set(selected) <= set(months):
+        raise ValueError("Missing evaluation months")
+    months = selected
     if not months:
         raise ValueError("No evaluation months selected")
 
@@ -92,14 +92,16 @@ def main() -> None:
     )
     loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0, collate_fn=collate_samples)
 
-    checkpoint = torch.load(resolve_path(args.checkpoint), map_location="cpu", weights_only=False)
-    model = build_pignn_from_config(config["model"])
+    if dataset.graph_id != checkpoint.get("graph_id"):
+        raise ValueError("Checkpoint graph mismatch")
+    model = build_pignn_from_config(checkpoint["config"]["model"])
     model.load_state_dict(checkpoint["model_state"])
     device = resolve_device(args.device or config["training"]["device"])
     model.to(device)
     model.eval()
 
     accumulator = StreamingMetrics()
+    native = StreamingMetrics()
     with torch.no_grad():
         for batch in loader:
             prediction = model(
@@ -108,9 +110,11 @@ def main() -> None:
                 batch["edge_attr"].to(device),
             )
             accumulator.update(prediction, batch["y"].to(device), dataset.in_region_mask)
+            native.update(prediction, batch["y"].to(device), batch["native_node_mask"] & dataset.in_region_mask)
 
     metrics = accumulator.compute()
-    print(metrics)
+    metrics.update({f"precipitation_{k}_mm_per_hour_interval": 1000 * metrics[f"precipitation_{k}"] for k in ("mae", "rmse", "bias")})
+    print({"strict_node_interpolated": metrics, "strict_native_coordinates": native.compute()})
 
 
 if __name__ == "__main__":

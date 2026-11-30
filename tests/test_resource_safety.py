@@ -18,13 +18,26 @@ class ResourceSafetyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             graph = root / "graph.pt"
-            torch.save({"pos": torch.tensor([[27., 85.], [27.1, 85.], [27.2, 85.]]),
+            torch.save({"in_region_mask": torch.ones(3, dtype=torch.bool), "pos": torch.tensor([[27., 85.], [27.1, 85.], [27.2, 85.]]),
                         "static_x": torch.zeros(3, 3), "edge_index": torch.tensor([[0, 1, 2], [1, 2, 0]]),
                         "edge_attr": torch.ones(3, 3)}, graph)
             dynamic, target = root / "dynamic.pt", root / "target.pt"
+            from src.data.contracts import graph_id, INPUT_UNITS, TARGET_NAMES, TARGET_UNITS
+            from src.data.dataset import FULL_FEATURE_NAMES
+            fingerprint = graph_id(torch.load(graph))
+            times = [f"1990-01-01 {i:02}:00" for i in range(4)]
             torch.save({"x_dynamic": torch.randn(4, 3, 6), "time_features": torch.zeros(4, 2),
-                        "timestamps": [str(i) for i in range(4)]}, dynamic)
-            torch.save({"y": torch.randn(4, 3, 4)}, target)
+                        "timestamps": times, "dynamic_feature_names": FULL_FEATURE_NAMES[:6],
+                        "temporal_feature_names": FULL_FEATURE_NAMES[-2:],
+                        "metadata": {"graph_id": fingerprint, "units": INPUT_UNITS}}, dynamic)
+            targets = dict(y=torch.randn(4, 3, 4), timestamps=times, target_names=TARGET_NAMES,
+                           metadata=dict(graph_id=fingerprint, units=TARGET_UNITS, precipitation=dict(
+                               deaccumulated=True, units="m", interval="1h", accumulation="hourly",
+                               time_convention="accumulation_ending_at_timestamp")))
+            torch.save(dict(targets, timestamps=times[::-1]), target)
+            with self.assertRaisesRegex(ValueError, "timestamps"):
+                make_loader(graph, [dynamic], [target], 1, True)
+            torch.save(targets, target)
             loader = make_loader(graph, [dynamic], [target], 1, True)
             model = build_pignn_from_config({"hidden_channels": 8, "edge_hidden_channels": 4,
                                             "message_hidden_channels": 8, "num_layers": 1})

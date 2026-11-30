@@ -12,6 +12,9 @@ from pathlib import Path
 
 import torch
 import yaml
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.data.contracts import validate_target
 
 
 FINAL_TARGET_NAMES = [
@@ -62,10 +65,15 @@ def _load_torch(path: Path) -> dict:
 
 
 def build_month(era5land_path: Path, output_path: Path, overwrite: bool) -> bool:
+    era5land = torch.load(era5land_path, mmap=True, weights_only=False)
+    fingerprint = era5land.get("metadata", {}).get("graph_id")
+    validate_target(era5land, fingerprint)
     if valid_torch_archive(output_path) and not overwrite:
+        validate_target(torch.load(output_path, mmap=True, weights_only=False), fingerprint)
+        if output_path.stat().st_mtime_ns < era5land_path.stat().st_mtime_ns:
+            raise ValueError(f"Target source changed; rebuild {output_path} with --overwrite")
         print(f"Skipping existing {output_path}")
         return False
-    era5land = _load_torch(era5land_path)
     y = era5land["y"].float()
     if y.shape[-1] != 4:
         raise ValueError(f"{era5land_path} expected 4 ERA5-Land target channels, got {y.shape[-1]}")
@@ -91,6 +99,7 @@ def build_month(era5land_path: Path, output_path: Path, overwrite: bool) -> bool
     torch.save(
         {
             "y": y,
+            "native_node_mask": era5land["native_node_mask"],
             "timestamps": list(era5land["timestamps"]),
             "target_names": FINAL_TARGET_NAMES,
             "metadata": {

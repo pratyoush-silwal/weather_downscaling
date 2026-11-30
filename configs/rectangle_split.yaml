@@ -1,0 +1,4 @@
+# Inclusive UTC calendar months. Do not reassign when data are missing.
+train: ["199001", "201612"]
+validation: ["201701", "201912"]
+test: ["202001", "202212"]

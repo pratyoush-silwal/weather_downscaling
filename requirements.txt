@@ -10,3 +10,5 @@ scipy
 torch
 xarray
 xgboost
+scikit-learn
+tabulate

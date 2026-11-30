@@ -16,34 +16,28 @@ def finite_mask(*tensors: torch.Tensor) -> torch.Tensor:
     return mask
 
 
-def masked_mse(
-    prediction: torch.Tensor,
-    target: torch.Tensor,
-    channel_weights: torch.Tensor | None = None,
-) -> torch.Tensor:
-    mask = finite_mask(prediction, target)
-    error = (prediction - torch.nan_to_num(target, nan=0.0)) ** 2
-    if channel_weights is not None:
-        weights = channel_weights.to(device=prediction.device, dtype=prediction.dtype)
-        error = error * weights.view(*([1] * (error.ndim - 1)), -1)
-    if not mask.any():
-        return prediction.new_tensor(0.0)
-    return error[mask].mean()
+def channel_errors(prediction, target, weights, kind):
+    if not torch.isfinite(prediction).all():
+        raise FloatingPointError("Non-finite model output")
+    if torch.isinf(target).any():
+        raise ValueError("Infinite target is not a missing label")
+    valid = ~torch.isnan(target)
+    dims = tuple(range(target.ndim - 1))
+    counts = valid.sum(dims)
+    residual = torch.where(valid, prediction - target.nan_to_num(), 0.)
+    errors = residual.square() if kind == "mse" else residual.abs()
+    means = errors.sum(dims) / counts.clamp_min(1)
+    weights = (torch.ones_like(means) if weights is None else weights.to(means)) * (counts > 0)
+    denom = weights.sum()
+    return (means * weights).sum() / denom.where(denom > 0, 1.), means, counts
 
 
-def masked_mae(
-    prediction: torch.Tensor,
-    target: torch.Tensor,
-    channel_weights: torch.Tensor | None = None,
-) -> torch.Tensor:
-    mask = finite_mask(prediction, target)
-    error = (prediction - torch.nan_to_num(target, nan=0.0)).abs()
-    if channel_weights is not None:
-        weights = channel_weights.to(device=prediction.device, dtype=prediction.dtype)
-        error = error * weights.view(*([1] * (error.ndim - 1)), -1)
-    if not mask.any():
-        return prediction.new_tensor(0.0)
-    return error[mask].mean()
+def masked_mse(prediction, target, channel_weights=None):
+    return channel_errors(prediction, target, channel_weights, "mse")[0]
+
+
+def masked_mae(prediction, target, channel_weights=None):
+    return channel_errors(prediction, target, channel_weights, "mae")[0]
 
 
 def _ensure_batched_node_values(values: torch.Tensor) -> tuple[torch.Tensor, bool]:
@@ -229,10 +223,10 @@ class PIGNNLoss(nn.Module):
 
         if target is None or self.weights.data == 0:
             data = prediction.new_tensor(0.0)
-        elif self.data_loss == "mse":
-            data = masked_mse(data_prediction, data_target, self.channel_weights)
-        elif self.data_loss == "mae":
-            data = masked_mae(data_prediction, data_target, self.channel_weights)
+        elif self.data_loss in ("mse", "mae"):
+            data, means, counts = channel_errors(data_prediction, data_target, self.channel_weights, self.data_loss)
+            components["channel_means"] = means
+            components["channel_counts"] = counts
         else:
             raise ValueError(f"Unsupported data loss: {self.data_loss}")
         components["data"] = data

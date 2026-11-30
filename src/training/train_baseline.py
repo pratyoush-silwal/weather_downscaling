@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from src.data.dataset import WeatherGraphDataset, MonthlySampler
 from src.models import build_mlp_baseline_from_config
-from src.training.metrics import StreamingMetrics
+from src.training.metrics import StreamingMetrics, normalized_score
 from src.training.train import collate_samples, default_split_months, load_config, paired_month_files, resolve_device, resolve_path
 
 
@@ -48,10 +48,13 @@ def build_month_datasets(config: dict, dynamic_dir: Path, target_dir: Path, trai
         test_months = [month for month in months if month not in set(train_months) | set(val_months or [])]
     train_pairs = [(d, t) for month, d, t in month_files if month in train_months]
     val_pairs = [(d, t) for month, d, t in month_files if month in (val_months or [])]
-    test_pairs = [(d, t) for month, d, t in month_files if month in test_months]
+    from src.training.train import validate_months
+    validate_months(months, train_months, val_months or [], test_months)
+    if not val_pairs:
+        raise ValueError("A held-out validation split is required")
     train_dataset = WeatherGraphDataset(graph_path, [d for d, _ in train_pairs], [t for _, t in train_pairs])
     val_dataset = WeatherGraphDataset(graph_path, [d for d, _ in val_pairs], [t for _, t in val_pairs]) if val_pairs else None
-    test_dataset = WeatherGraphDataset(graph_path, [d for d, _ in test_pairs], [t for _, t in test_pairs]) if test_pairs else None
+    test_dataset = None  # Test is evaluated explicitly by the comparison entry point.
     return train_dataset, val_dataset, test_dataset, train_months, val_months or [], test_months
 
 
@@ -102,6 +105,10 @@ def train_mlp(config: dict, train_dataset: WeatherGraphDataset, val_dataset: Wea
     from src.utils.normalization import affine_parameters
     _, scales = affine_parameters(4, None, config["loss"].get("channel_scales"))
     scales = scales.to(device)
+    from src.training.metrics import normalized_score
+    import copy
+    weights = torch.tensor(config["loss"]["channel_weights"], device=device)
+    best_score = float("inf")
     loader = DataLoader(
         train_dataset,
         batch_size=int(config["baselines"]["mlp"]["batch_size"]),
@@ -114,9 +121,16 @@ def train_mlp(config: dict, train_dataset: WeatherGraphDataset, val_dataset: Wea
         for batch in loader:
             optimizer.zero_grad(set_to_none=True)
             prediction = model(batch["x"].to(device))
-            loss = masked_mse(prediction / scales, batch["y"].to(device) / scales)
+            y = batch["y"].to(device)
+            loss = masked_mse(prediction / scales, y / scales, weights)
+            if not torch.isfinite(y).any():
+                continue
             loss.backward()
             optimizer.step()
+        current = normalized_score(evaluate_model(model, val_dataset, device), config)
+        if current < best_score:
+            best_score, best_state = current, copy.deepcopy(model.state_dict())
+    model.load_state_dict(best_state)
     train_metrics = evaluate_model(model, train_dataset, device)
     val_metrics = evaluate_model(model, val_dataset, device) if val_dataset is not None else {}
     return model, train_metrics, val_metrics
@@ -190,6 +204,9 @@ def main() -> None:
     target_dir = resolve_path(args.target_dir or config["targets"]["output_dir"])
     output_dir = resolve_path(args.output_dir or config["baselines"]["output_dir"]) / args.model
     output_dir.mkdir(parents=True, exist_ok=True)
+    if any(output_dir.iterdir()):
+        raise ValueError(f"Refusing to overwrite {output_dir}; choose a new output directory")
+    torch.manual_seed(config["training"]["seed"])
 
     train_dataset, val_dataset, test_dataset, train_months, val_months, test_months = build_month_datasets(
         config, dynamic_dir, target_dir, args.train_months, args.val_months
@@ -231,13 +248,17 @@ def main() -> None:
         "validation": val_metrics,
         "test": test_metrics,
         "primary_metric": config["baselines"]["primary_metric"],
-        "validation_primary_value": mean_rmse(val_metrics) if val_metrics else mean_rmse(train_metrics),
+        "validation_primary_value": normalized_score(val_metrics, config),
+        "graph_id": train_dataset.graph_id,
+        "train_data_id": train_dataset.data_id,
+        "validation_data_id": val_dataset.data_id,
     }
     with (output_dir / "metrics.json").open("w", encoding="utf-8") as handle:
         json.dump(metrics, handle, indent=2)
     print(metrics)
     if artifact is not None:
         print(f"saved {artifact}")
+    (output_dir / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
 
 
 if __name__ == "__main__":

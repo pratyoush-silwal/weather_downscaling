@@ -1,8 +1,8 @@
-runs_root: runs/hyperparameter_sweep
+runs_root: runs/rectangle_hourly_v1/sweep
 resume: true
 overwrite_data: false
 continue_on_error: false
-selection_metric: best_val_loss
+selection_metric: best_validation_score
 
 # Optional fixed settings applied to every run.
 fixed_overrides:
@@ -31,10 +31,6 @@ aliases:
 search_space:
   region.clip_buffer_deg:
     - 0.0
-    - 0.05
-    - 0.10
-    - 0.20
-    - 0.30
   model.hidden_channels:
     - 128
   model.num_layers:

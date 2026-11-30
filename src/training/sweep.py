@@ -103,7 +103,7 @@ def write_summary(runs_root: Path, selection_metric: str) -> None:
         row = {
             "run_name": metrics_path.parent.name,
             "selection_metric": metrics_value(metrics, selection_metric),
-            "best_val_loss": metrics.get("best_val_loss"),
+            "best_validation_score": metrics.get("best_validation_score"),
             "best_epoch": metrics.get("best_epoch"),
             "clip_buffer_deg": get_dotted(config, "region.clip_buffer_deg"),
             "hidden_channels": get_dotted(config, "model.hidden_channels"),
@@ -136,7 +136,7 @@ def main() -> None:
     fixed_overrides = sweep.get("fixed_overrides", {})
     aliases = sweep.get("aliases", {})
     prep_prefixes = sweep.get("prep_key_prefixes", ["region.", "graph."])
-    selection_metric = sweep.get("selection_metric", "best_val_loss")
+    selection_metric = sweep.get("selection_metric", "best_validation_score")
     resume = bool(sweep.get("resume", True))
     overwrite_data = bool(sweep.get("overwrite_data", False))
     continue_on_error = bool(sweep.get("continue_on_error", False))
@@ -162,12 +162,19 @@ def main() -> None:
         status_path = run_dir / "status.json"
         config_path = run_dir / "config.yaml"
 
-        with config_path.open("w", encoding="utf-8") as handle:
-            yaml.safe_dump(merged, handle, sort_keys=False)
-
+        if config_path.exists() and load_yaml(config_path) != merged:
+            raise ValueError(f"Configuration changed for {run_name}; use a fresh runs_root")
         if resume and metrics_path.exists():
+            if not config_path.exists():
+                raise ValueError(f"Missing saved configuration for completed {run_name}")
+            old = json.loads(metrics_path.read_text())
+            if ((train_months and old.get("train_months") != train_months)
+                    or (val_months and old.get("val_months") != val_months)):
+                raise ValueError(f"Split changed for completed {run_name}")
             print(f"Skipping completed {run_name}")
             continue
+        with config_path.open("w", encoding="utf-8") as handle:
+            yaml.safe_dump(merged, handle, sort_keys=False)
 
         prep_cfg = prep_overrides({**fixed_overrides, **combo}, prep_prefixes)
         clip_buffer = float(get_dotted(merged, "region.clip_buffer_deg", 0.0))

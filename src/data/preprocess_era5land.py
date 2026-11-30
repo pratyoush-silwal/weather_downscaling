@@ -14,6 +14,7 @@ import pandas as pd
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.data.contracts import TARGET_UNITS, graph_id, validate_target
 
 from src.data.preprocess_era5 import (
     interpolate_to_nodes,
@@ -95,12 +96,21 @@ def deaccumulate_precipitation(times, cumulative, previous_time=None, previous_v
     # Only tolerate sub-micron rounding errors, not unexplained resets.
     if np.any(hourly < -1e-7):
         raise ValueError("Significant negative hourly precipitation after de-accumulation")
-    return np.maximum(hourly, 0)
+    np.maximum(hourly, 0, out=hourly)
+    for end in np.flatnonzero(times.hour == 0):
+        if end >= 23 and times[end] - times[end-23] == pd.Timedelta(hours=23):
+            reconstructed = hourly[end-23:end+1].sum(axis=0)
+            valid = np.isfinite(reconstructed)
+            if not np.allclose(reconstructed[valid], values[end][valid], atol=2.4e-6, rtol=1e-6):
+                raise ValueError(f"Daily precipitation reconstruction failed at {times[end]}")
+    return hourly
 
 
 def _load_interp(xr, ds, logical_name: str, lat: np.ndarray, lon: np.ndarray, method: str):
     timestamps = _timestamps(ds)
     field = ds[variable_name(ds, logical_name)]
+    if logical_name == "tp" and field.attrs.get("units") != "m":
+        raise ValueError("Expected cumulative ERA5-Land precipitation in metres")
     data = np.empty((len(timestamps), len(lat)), dtype=np.float64 if logical_name == "tp" else np.float32)
     for start in range(0, len(timestamps), 48):
         window = slice(start, start + 48)
@@ -122,6 +132,7 @@ def preprocess_month(
     precip_path = precip_input_dir / f"era5land_precip_{yyyymm}.nc"
     output_path = output_dir / f"era5land_targets_{yyyymm}.pt"
     if valid_torch_archive(output_path) and not overwrite:
+        validate_target(torch.load(output_path, mmap=True, weights_only=False), graph_id(graph))
         print(f"Skipping existing {output_path}")
         return False
     if not input_path.exists():
@@ -133,6 +144,9 @@ def preprocess_month(
     lon = pos[:, 1]
     with open_dataset(xr, input_path) as ds:
         timestamps, t2m = _load_interp(xr, ds, "t2m", lat, lon, method)
+        from src.data.preprocess_era5 import lat_name, lon_name
+        native = (np.isclose(lat[:, None], ds[lat_name(ds)].values, atol=1e-5, rtol=0).any(1)
+                  & np.isclose(lon[:, None], ds[lon_name(ds)].values, atol=1e-5, rtol=0).any(1))
         _, u10 = _load_interp(xr, ds, "u10", lat, lon, method)
         _, v10 = _load_interp(xr, ds, "v10", lat, lon, method)
         if any(name in ds.data_vars for name in VARIABLE_CANDIDATES["tp"]):
@@ -178,8 +192,11 @@ def preprocess_month(
             "y": torch.from_numpy(y),
             "timestamps": [str(value) for value in common],
             "target_names": TARGET_NAMES,
+            "native_node_mask": torch.from_numpy(native),
             "metadata": {
                 "month": yyyymm,
+                "graph_id": graph_id(graph),
+                "units": TARGET_UNITS,
                 "era5land_file": str(output_path),
                 "source_file": str(input_path),
                 "precipitation_file": str(precip_path if precip_path.exists() else input_path),
@@ -189,6 +206,7 @@ def preprocess_month(
                     "interval": "1h",
                     "time_convention": "accumulation_ending_at_timestamp",
                     "units": "m",
+                    "valid_count": int(np.isfinite(y[..., 1]).sum()),
                     "deaccumulated": True,
                     "deaccumulation_rule": "01 UTC reset; otherwise adjacent-hour difference",
                     "missing_predecessor": "masked_as_nan",

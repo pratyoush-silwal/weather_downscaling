@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+import hashlib
 import calendar
 from pathlib import Path
 from typing import Sequence
 from zipfile import is_zipfile
 
 import torch
+import pandas as pd
+from .contracts import graph_id, INPUT_UNITS, validate_target
 from torch.utils.data import Dataset, Sampler
 
 
@@ -114,7 +117,13 @@ class WeatherGraphDataset(Dataset):
         self.edge_index = self.graph["edge_index"].long()
         self.edge_attr = self.graph["edge_attr"].float()
         self.pos = self.graph["pos"].float()
-        self.in_region_mask = self.graph.get("in_region_mask", torch.ones(self.pos.shape[0], dtype=torch.bool)).bool()
+        self.graph_id = graph_id(self.graph)
+        self.in_region_mask = self.graph["in_region_mask"]
+        if (self.static_x.shape != (len(self.pos), 3) or not torch.isfinite(self.static_x).all()
+                or self.edge_index.shape[0] != 2 or self.edge_index.numel() == 0
+                or self.edge_index.min() < 0 or self.edge_index.max() >= len(self.pos)
+                or self.edge_attr.shape != (self.edge_index.shape[1], 3) or not torch.isfinite(self.edge_attr).all()):
+            raise ValueError("Invalid terrain or graph topology")
 
         if isinstance(dynamic_paths, (str, Path)):
             path = Path(dynamic_paths)
@@ -127,8 +136,7 @@ class WeatherGraphDataset(Dataset):
         if skip_invalid_dynamic:
             invalid = [path for path in self.dynamic_paths if not is_zipfile(path)]
             if invalid:
-                print(f"Skipping {len(invalid)} invalid dynamic tensor file(s)")
-                self.dynamic_paths = [path for path in self.dynamic_paths if path not in invalid]
+                raise ValueError(f"Invalid dynamic tensor: {invalid[0]}")
         if not self.dynamic_paths:
             raise ValueError("No dynamic ERA5 tensor files were provided")
 
@@ -144,21 +152,39 @@ class WeatherGraphDataset(Dataset):
 
         self._lengths: list[int] = []
         self._cumulative: list[int] = []
+        identity = hashlib.sha256(self.graph_id.encode())
         total = 0
-        for path in self.dynamic_paths:
-            length = _month_length_from_path(path) if infer_full_month_lengths else None
-            if length is None:
-                package = _load_torch(path)
-                if "x_dynamic" not in package or "time_features" not in package:
-                    raise ValueError(f"{path} is not an era5_monthly_dynamic_tensor package")
-                length = int(package["x_dynamic"].shape[0])
-                if package["x_dynamic"].shape[1] != self.static_x.shape[0]:
-                    raise ValueError(f"{path} node count does not match static graph")
+        for i, path in enumerate(self.dynamic_paths):
+            package = _load_torch(path)
+            times = pd.to_datetime(package["timestamps"], utc=True)
+            length = len(times)
+            n = len(self.pos)
+            month = path.stem.rsplit("_", 1)[-1]
+            expected = _month_length_from_path(path)
+            if (not length or not times.equals(pd.date_range(times[0].floor("h"), periods=length, freq="h"))
+                    or (expected and (times[0].strftime("%Y%m%d%H") != month + "0100" or length != expected))):
+                raise ValueError(f"Incomplete or unordered hourly timestamps: {path}")
+            meta = package.get("metadata", {})
+            if (package["x_dynamic"].shape != (length, n, 6) or package["time_features"].shape != (length, 2)
+                    or meta.get("graph_id") != self.graph_id or meta.get("units") != INPUT_UNITS
+                    or package.get("dynamic_feature_names") != FULL_FEATURE_NAMES[:6]
+                    or package.get("temporal_feature_names") != FULL_FEATURE_NAMES[-2:]):
+                raise ValueError(f"Incompatible dynamic features, units or graph: {path}")
+            if self.target_paths is not None:
+                target = _load_torch(self.target_paths[i])
+                validate_target(target, self.graph_id)
+                if target["y"].shape != (length, n, 4) or not times.equals(pd.to_datetime(target["timestamps"], utc=True)):
+                    raise ValueError(f"Target timestamps or dimensions do not match {path}")
             self._lengths.append(length)
+            identity.update(times.asi8.tobytes())
+            for source in [path] + ([self.target_paths[i]] if self.target_paths else []):
+                stat = source.stat()
+                identity.update(f"{source.resolve()}:{stat.st_size}:{stat.st_mtime_ns}\n".encode())
             total += length
             self._cumulative.append(total)
 
         self._cache_index: int | None = None
+        self.data_id = identity.hexdigest()
         self._cache_dynamic: dict | None = None
         self._cache_target: dict | None = None
 
@@ -206,5 +232,7 @@ class WeatherGraphDataset(Dataset):
             "dynamic_path": str(self.dynamic_paths[file_index]),
         }
         if target is not None:
+            if "native_node_mask" in target:
+                sample["native_node_mask"] = target["native_node_mask"]
             sample["y"] = target["y"][local_index].float()
         return sample

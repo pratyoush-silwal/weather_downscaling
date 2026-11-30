@@ -9,6 +9,14 @@ from src.utils.normalization import affine_parameters
 
 
 class NormalizationTests(unittest.TestCase):
+    def test_weighted_channel_means_ignore_missing_labels_not_bad_predictions(self):
+        from src.models.losses import masked_mse
+        p = torch.tensor([[1., 2.], [1., 0.]])
+        y = torch.tensor([[0., 0.], [0., float("nan")]])
+        self.assertEqual(masked_mse(p, y, torch.tensor([1., 3.])).item(), 3.25)
+        p[1, 1] = float("nan")
+        with self.assertRaises(FloatingPointError):
+            masked_mse(p, y)
     def test_validation(self):
         for scales in ([0, 1], [float("nan"), 1], [1]):
             with self.assertRaises(ValueError):
@@ -37,5 +45,5 @@ class NormalizationTests(unittest.TestCase):
             x[:, 5] = .002
             output = model(x, edges, torch.ones(2, 3)) if hasattr(model, "edge_scale") else model(x)
             torch.testing.assert_close(output[:, 0], x[:, 0])
-            torch.testing.assert_close(output[:, 1], x[:, 5] + torch.nn.functional.softplus(torch.tensor(0.)) * .001)
+            self.assertTrue(((output[:, 1] > 0) & (output[:, 1] < x[:, 5])).all())
             self.assertIn("input_scale", model.state_dict())

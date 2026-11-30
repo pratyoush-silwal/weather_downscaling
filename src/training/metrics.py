@@ -8,6 +8,16 @@ import torch
 TARGET_NAMES = ["temperature", "precipitation", "u_wind", "v_wind"]
 
 
+def normalized_score(metrics, config):
+    import math
+    scales = config["loss"]["channel_scales"]
+    weights = config["loss"]["channel_weights"]
+    value = sum(metrics[name + "_rmse"] * w / s for name, w, s in zip(TARGET_NAMES, weights, scales)) / sum(weights)
+    if not math.isfinite(value):
+        raise ValueError("Undefined validation selection score")
+    return value
+
+
 class StreamingMetrics:
     """Constant-memory sufficient statistics for RMSE, MAE and bias."""
 
@@ -15,6 +25,8 @@ class StreamingMetrics:
         self.totals = None
 
     def update(self, prediction, target, node_mask=None):
+        if not torch.isfinite(prediction).all():
+            raise FloatingPointError("Non-finite evaluation prediction")
         mask = torch.isfinite(prediction) & torch.isfinite(target)
         region = _expanded_node_mask(node_mask, prediction)
         if region is not None:

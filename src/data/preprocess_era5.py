@@ -26,6 +26,9 @@ import numpy as np
 import pandas as pd
 import torch
 import yaml
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.data.contracts import INPUT_UNITS, graph_id
 
 
 ATMOSPHERIC_CHANNELS = [
@@ -329,6 +332,9 @@ def preprocess_month(xr, graph: dict, input_dir: Path, output_dir: Path, yyyymm:
     paths = raw_paths(input_dir, yyyymm)
     output_path = output_dir / f"era5_dynamic_{yyyymm}.pt"
     if valid_torch_archive(output_path) and not args.overwrite:
+        cached = torch.load(output_path, mmap=True, weights_only=False)
+        if cached.get("metadata", {}).get("graph_id") != graph_id(graph):
+            raise ValueError(f"Stale graph metadata in {output_path}; use --overwrite")
         print(f"Skipping existing {output_path}")
         return False
     if output_path.exists() and not args.overwrite:
@@ -385,6 +391,8 @@ def preprocess_month(xr, graph: dict, input_dir: Path, output_dir: Path, yyyymm:
         "node_count": int(node_count),
         "metadata": {
             "source_files": {key: str(path) for key, path in paths.items()},
+            "graph_id": graph_id(graph),
+            "units": [*INPUT_UNITS[:4], "m" if args.z500_as_height else INPUT_UNITS[4], "m"],
             "month": yyyymm,
             "interpolation": args.method,
             "z500_units": "m" if args.z500_as_height else "m^2 s^-2",
