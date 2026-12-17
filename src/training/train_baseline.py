@@ -182,6 +182,7 @@ def train_xgboost(config: dict, train_dataset: WeatherGraphDataset, val_dataset:
             reg_lambda=float(cfg["reg_lambda"]),
             random_state=int(cfg["random_state"]),
             tree_method="hist",
+            device=cfg.get("device", "cpu"),
             objective="reg:squarederror",
         )
     )
