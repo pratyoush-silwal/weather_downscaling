@@ -554,6 +554,24 @@ python src/training/train_baseline.py --model xgboost
 python src/training/sweep.py --config configs/default.yaml --sweep-config configs/hyperparameter_sweep.yaml
 ```
 
+Predict one or more complete preprocessed months without target files:
+
+```bash
+python src/inference/predict.py --model pignn --config runs/server_rectangle/config.yaml \
+  --artifact runs/server_rectangle/checkpoints/best.pt --months 201701 \
+  --output-dir runs/predictions --device auto
+```
+
+Use `vanilla_gnn` with its own best checkpoint, `mlp` with its `model.pt`, or
+`xgboost` with its `model.pkl`. Keep the baseline trainer's sibling
+`metrics.json` and `config.yaml`. For `interpolation`, omit `--artifact`.
+Only load trusted artifacts. Use `--graph` and `--dynamic-dir` to override
+input locations. The default batch size is one hour; increase it if memory permits.
+Each new `<model>_YYYYMM.pt` stores hourly predictions shaped [time, node, 4]
+in temperature (K), hourly precipitation (m), eastward and northward wind (m/s)
+order, with timestamps, coordinates and the strict-region mask. Halo nodes are
+retained where present. Outputs are raw model predictions, not calibrated forecasts.
+
 ## Notes
 
 - The first experiment uses the full rectangle and data loss only. Coarse rain is an input, not a lower bound on the prediction. Regenerate legacy tensors: graph identity, channel units and matching hourly timestamps are required.
